@@ -1,0 +1,60 @@
+[package]
+name = "rust-kvm"
+version = "0.1.0"
+edition = "2024"
+autobins = false
+description = "Remote desktop over Cloudflare Tunnel with WGC and H.264 hardware encoding"
+license = "MIT"
+
+[features]
+windows-app = []
+
+[lib]
+name = "rust_kvm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-kvm-backend"
+path = "src/bin/backend.rs"
+
+[[bin]]
+name = "rust-kvm"
+path = "src/bin/app.rs"
+required-features = ["windows-app"]
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+enigo = "0.6.1"
+hex = "0.4"
+minifb = "0.29"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+snow = "0.10"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+bytes = "1"
+hang = "0.21.24"
+moq-net = "0.3.23"
+moq-video = { version = "0.1.23", default-features = false, features = ["capture", "openh264"] }
+xcap = "0.9.10"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_System_Com",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_System_Registry",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tempfile = "3"
+argon2 = "0.5"
+[build-dependencies]
+sha2 = "0.10"

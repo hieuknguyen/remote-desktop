@@ -1,0 +1,4 @@
+/target
+/assets/cloudflared-windows-amd64.exe
+/dist/
+/.continue/
