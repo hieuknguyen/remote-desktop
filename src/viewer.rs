@@ -20,7 +20,7 @@ use moq_video::{
 use serde::Deserialize;
 use snow::TransportState;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -57,6 +57,8 @@ struct DisplayFrame {
 
 const MOUSE_BUTTONS: [&str; 5] = ["left", "right", "middle", "back", "forward"];
 const VIEWER_TITLE: &str = "Rust KVM — Qua Cloudflare — F11: toàn màn hình, Esc: thoát";
+const KEY_REPEAT_DELAY: Duration = Duration::from_millis(500);
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(33);
 
 #[derive(Debug)]
 pub struct SessionInterrupted {
@@ -161,6 +163,7 @@ pub async fn run_with_status(
 
     let mut frame = first;
     let mut previous_keys = HashSet::<String>::new();
+    let mut key_repeat_deadlines = HashMap::<String, Instant>::new();
     let mut fullscreen = false;
     let mut windowed_placement = None;
     let mut previous_f11_down = false;
@@ -269,6 +272,12 @@ pub async fn run_with_status(
             .filter_map(key_code)
             .collect();
         forward_key_changes(&event_tx, &previous_keys, &current_keys);
+        forward_key_repeats(
+            &event_tx,
+            &current_keys,
+            &mut key_repeat_deadlines,
+            Instant::now(),
+        );
         previous_keys = current_keys;
 
         let mut pointer_on_image = false;
@@ -393,6 +402,49 @@ fn forward_key_changes(
                     code: code.clone(),
                     down,
                 });
+            }
+        }
+    }
+}
+
+fn is_repeatable_key(code: &str) -> bool {
+    match code {
+        "space" | "enter" | "backspace" | "delete" | "insert" | "home" | "end" | "page_up"
+        | "page_down" | "left" | "right" | "up" | "down" => true,
+        _ if code.len() == 1 => true,
+        _ if code.starts_with("numpad") => true,
+        _ => false,
+    }
+}
+
+/* minifb only reports which keys are currently held, so Windows auto-repeat
+ * must be synthesized here. Each repeat is sent as a tap so the host sees a
+ * regular key press even while the viewer key stays held. */
+fn forward_key_repeats(
+    events: &mpsc::UnboundedSender<InputEvent>,
+    current: &HashSet<String>,
+    deadlines: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    deadlines.retain(|code, _| current.contains(code));
+    for code in current {
+        if !is_repeatable_key(code) {
+            continue;
+        }
+        let deadline = deadlines
+            .entry(code.clone())
+            .or_insert_with(|| now + KEY_REPEAT_DELAY);
+        if now >= *deadline {
+            let _ = events.send(InputEvent::Key {
+                code: code.clone(),
+                down: true,
+            });
+            let _ = events.send(InputEvent::Key {
+                code: code.clone(),
+                down: false,
+            });
+            while *deadline <= now {
+                *deadline += KEY_REPEAT_INTERVAL;
             }
         }
     }
