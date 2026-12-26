@@ -20,7 +20,9 @@ use moq_video::{
 use serde::Deserialize;
 use snow::TransportState;
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
+    sync::atomic::{AtomicIsize, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -31,16 +33,18 @@ use tokio::{
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
         },
         WindowsAndMessaging::{
-            GWL_STYLE, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-            SM_CXSCREEN, SM_CYSCREEN, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOOWNERZORDER,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-            WS_OVERLAPPEDWINDOW, WS_POPUP,
+            BringWindowToTop, CallNextHookEx, GWL_STYLE, GetForegroundWindow, GetSystemMetrics,
+            GetWindowLongPtrW, GetWindowRect, HHOOK, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, SM_CXSCREEN,
+            SM_CYSCREEN, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOOWNERZORDER, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
+            WM_SYSKEYDOWN, WM_SYSKEYUP, WS_OVERLAPPEDWINDOW, WS_POPUP,
         },
     },
 };
@@ -59,6 +63,151 @@ const MOUSE_BUTTONS: [&str; 5] = ["left", "right", "middle", "back", "forward"];
 const VIEWER_TITLE: &str = "Rust KVM — Qua Cloudflare — F11: toàn màn hình, Esc: thoát";
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(33);
+
+struct HookKeyEvent {
+    vk: u16,
+    scan: u16,
+    extended: bool,
+    down: bool,
+}
+
+thread_local! {
+    static HOOK_KEY_EVENTS: RefCell<Vec<HookKeyEvent>> = const { RefCell::new(Vec::new()) };
+}
+
+static KEYBOARD_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let target = KEYBOARD_HOOK_HWND.load(Ordering::Relaxed);
+        if target != 0 {
+            let foreground = unsafe { GetForegroundWindow() }.0 as isize;
+            if foreground == target {
+                let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+                let message = wparam.0 as u32;
+                let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+                let up = message == WM_KEYUP || message == WM_SYSKEYUP;
+                if down || up {
+                    let event = HookKeyEvent {
+                        vk: info.vkCode as u16,
+                        scan: info.scanCode as u16,
+                        extended: info.flags.contains(LLKHF_EXTENDED),
+                        down,
+                    };
+                    let _ = HOOK_KEY_EVENTS.try_with(|events| {
+                        if let Ok(mut events) = events.try_borrow_mut() {
+                            events.push(event);
+                        }
+                    });
+                    // Suppress the key locally so Windows shortcuts (Alt+Tab, Win,
+                    // Ctrl+Shift+Esc, ...) are forwarded to the host instead.
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+struct KeyboardHook {
+    hook: HHOOK,
+}
+
+impl KeyboardHook {
+    fn install(hwnd: HWND) -> Option<Self> {
+        KEYBOARD_HOOK_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        HOOK_KEY_EVENTS.with(|events| events.borrow_mut().clear());
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), None, 0) } {
+            Ok(hook) => Some(Self { hook }),
+            Err(error) => {
+                KEYBOARD_HOOK_HWND.store(0, Ordering::SeqCst);
+                eprintln!("Could not install the viewer keyboard hook: {error}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for KeyboardHook {
+    fn drop(&mut self) {
+        KEYBOARD_HOOK_HWND.store(0, Ordering::SeqCst);
+        HOOK_KEY_EVENTS.with(|events| events.borrow_mut().clear());
+        let _ = unsafe { UnhookWindowsHookEx(self.hook) };
+    }
+}
+
+fn drain_hook_key_events() -> Vec<HookKeyEvent> {
+    HOOK_KEY_EVENTS.with(|events| events.borrow_mut().drain(..).collect())
+}
+
+fn hook_key_code(vk: u16, scan: u16, extended: bool) -> Option<&'static str> {
+    const LETTERS: [&str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r",
+        "s", "t", "u", "v", "w", "x", "y", "z",
+    ];
+    const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+    const NUMPAD: [&str; 10] = [
+        "numpad0", "numpad1", "numpad2", "numpad3", "numpad4", "numpad5", "numpad6", "numpad7",
+        "numpad8", "numpad9",
+    ];
+    const FUNCTION: [&str; 12] = [
+        "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+    ];
+
+    match vk {
+        0x41..=0x5A => Some(LETTERS[(vk - 0x41) as usize]),
+        0x30..=0x39 => Some(DIGITS[(vk - 0x30) as usize]),
+        0x60..=0x69 => Some(NUMPAD[(vk - 0x60) as usize]),
+        0x70..=0x7B => Some(FUNCTION[(vk - 0x70) as usize]),
+        0x6E => Some("numpad_decimal"),
+        0x6F => Some("numpad_divide"),
+        0x6A => Some("numpad_multiply"),
+        0x6D => Some("numpad_subtract"),
+        0x6B => Some("numpad_add"),
+        0x08 => Some("backspace"),
+        0x09 => Some("tab"),
+        0x0D => Some("enter"),
+        0x10 => Some(if scan == 0x36 { "shift_r" } else { "shift_l" }),
+        0x11 => Some(if extended { "ctrl_r" } else { "ctrl_l" }),
+        0x12 => Some(if extended { "alt_r" } else { "alt_l" }),
+        0x13 => Some("pause"),
+        0x14 => Some("caps_lock"),
+        0x1B => Some("escape"),
+        0x20 => Some("space"),
+        0x21 => Some("page_up"),
+        0x22 => Some("page_down"),
+        0x23 => Some("end"),
+        0x24 => Some("home"),
+        0x25 => Some("left"),
+        0x26 => Some("up"),
+        0x27 => Some("right"),
+        0x28 => Some("down"),
+        0x2D => Some("insert"),
+        0x2E => Some("delete"),
+        0x5B => Some("meta_l"),
+        0x5C => Some("meta_r"),
+        0x90 => Some("num_lock"),
+        0x91 => Some("scroll_lock"),
+        0xA0 => Some("shift_l"),
+        0xA1 => Some("shift_r"),
+        0xA2 => Some("ctrl_l"),
+        0xA3 => Some("ctrl_r"),
+        0xA4 => Some("alt_l"),
+        0xA5 => Some("alt_r"),
+        0xBA => Some(";"),
+        0xBB => Some("="),
+        0xBC => Some(","),
+        0xBD => Some("-"),
+        0xBE => Some("."),
+        0xBF => Some("/"),
+        0xC0 => Some("`"),
+        0xDB => Some("["),
+        0xDC => Some("\\"),
+        0xDD => Some("]"),
+        0xDE => Some("'"),
+        _ => None,
+    }
+}
 
 #[derive(Debug)]
 pub struct SessionInterrupted {
@@ -154,7 +303,10 @@ pub async fn run_with_status(
     window
         .update_with_buffer(&first.pixels, first.width, first.height)
         .context("Could not draw the first frame in the viewer window")?;
+    let _ = unsafe { BringWindowToTop(hwnd) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
+    let keyboard_hook = KeyboardHook::install(hwnd);
+    let mut hook_held_keys = HashSet::<String>::new();
     if let Some(status) = &status {
         let _ = status.send("Đang điều khiển máy tính từ xa.".to_owned());
     }
@@ -212,17 +364,31 @@ pub async fn run_with_status(
             }
         }
         let focused = unsafe { GetForegroundWindow() } == hwnd;
-        let pressed_keys = if focused {
-            window.get_keys()
+        let pressed_codes: HashSet<String> = if keyboard_hook.is_some() {
+            let events = drain_hook_key_events();
+            if focused {
+                for event in events {
+                    if let Some(code) = hook_key_code(event.vk, event.scan, event.extended) {
+                        if event.down {
+                            hook_held_keys.insert(code.to_owned());
+                        } else {
+                            hook_held_keys.remove(code);
+                        }
+                    }
+                }
+            } else {
+                hook_held_keys.clear();
+            }
+            hook_held_keys.clone()
+        } else if focused {
+            window.get_keys().into_iter().filter_map(key_code).collect()
         } else {
-            Vec::new()
+            HashSet::new()
         };
-        let ctrl_shortcut = (pressed_keys.contains(&UiKey::LeftCtrl)
-            || pressed_keys.contains(&UiKey::RightCtrl))
-            && !pressed_keys
-                .iter()
-                .any(|key| matches!(key, UiKey::LeftAlt | UiKey::RightAlt));
-        if ctrl_shortcut && pressed_keys.contains(&UiKey::C) && !previous_keys.contains("c") {
+        let ctrl_shortcut = (pressed_codes.contains("ctrl_l") || pressed_codes.contains("ctrl_r"))
+            && !pressed_codes.contains("alt_l")
+            && !pressed_codes.contains("alt_r");
+        if ctrl_shortcut && pressed_codes.contains("c") && !previous_keys.contains("c") {
             // A quick paste after a remote copy should use the host's new clipboard.
             clipboard_text = clipboard
                 .as_mut()
@@ -230,7 +396,7 @@ pub async fn run_with_status(
             host_clipboard_preferred = true;
         }
         let paste_pressed =
-            ctrl_shortcut && pressed_keys.contains(&UiKey::V) && !previous_keys.contains("v");
+            ctrl_shortcut && pressed_codes.contains("v") && !previous_keys.contains("v");
         if paste_pressed || Instant::now() >= next_clipboard_poll {
             next_clipboard_poll = Instant::now() + Duration::from_millis(200);
             if clipboard.is_none() {
@@ -255,8 +421,8 @@ pub async fn run_with_status(
             }
         }
 
-        let f11_down = pressed_keys.contains(&UiKey::F11);
-        let escape_down = pressed_keys.contains(&UiKey::Escape);
+        let f11_down = pressed_codes.contains("f11");
+        let escape_down = pressed_codes.contains("escape");
         let consume_escape = fullscreen && escape_down;
         let toggle_fullscreen =
             (f11_down && !previous_f11_down) || (consume_escape && !previous_escape_down);
@@ -266,10 +432,9 @@ pub async fn run_with_status(
             toggle_viewer_fullscreen(&window, &mut windowed_placement)?;
             fullscreen = windowed_placement.is_some();
         }
-        let current_keys: HashSet<String> = pressed_keys
+        let current_keys: HashSet<String> = pressed_codes
             .into_iter()
-            .filter(|key| *key != UiKey::F11 && !(consume_escape && *key == UiKey::Escape))
-            .filter_map(key_code)
+            .filter(|code| code != "f11" && !(consume_escape && code == "escape"))
             .collect();
         forward_key_changes(&event_tx, &previous_keys, &current_keys);
         forward_key_repeats(
@@ -349,6 +514,7 @@ pub async fn run_with_status(
 
     let remote_disconnected = window.is_open();
     let connected_for = connected_at.elapsed();
+    drop(keyboard_hook);
     drop(event_tx);
     drop(window);
     let input_result = if input_task.is_finished() {
@@ -752,6 +918,30 @@ fn parse_header(record: &[u8]) -> Result<FrameStart> {
         chunk_count,
         keyframe: record[23] == 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_key_code_maps_modifiers_and_combinations() {
+        assert_eq!(hook_key_code(0xA2, 0x1D, false), Some("ctrl_l"));
+        assert_eq!(hook_key_code(0xA3, 0x1D, true), Some("ctrl_r"));
+        assert_eq!(hook_key_code(0xA4, 0x38, false), Some("alt_l"));
+        assert_eq!(hook_key_code(0xA5, 0x38, true), Some("alt_r"));
+        assert_eq!(hook_key_code(0xA0, 0x2A, false), Some("shift_l"));
+        assert_eq!(hook_key_code(0xA1, 0x36, false), Some("shift_r"));
+        assert_eq!(hook_key_code(0x5B, 0x5B, false), Some("meta_l"));
+        assert_eq!(hook_key_code(0x5C, 0x5C, true), Some("meta_r"));
+        assert_eq!(hook_key_code(0x41, 0x1E, false), Some("a"));
+        assert_eq!(hook_key_code(0x31, 0x02, false), Some("1"));
+        assert_eq!(hook_key_code(0x09, 0x0F, false), Some("tab"));
+        assert_eq!(hook_key_code(0x70, 0x3B, false), Some("f1"));
+        assert_eq!(hook_key_code(0x0D, 0x1C, false), Some("enter"));
+        assert_eq!(hook_key_code(0x2E, 0x53, true), Some("delete"));
+        assert_eq!(hook_key_code(0xBA, 0x27, false), Some(";"));
+    }
 }
 
 fn key_code(key: UiKey) -> Option<String> {
